@@ -2,6 +2,12 @@
 
 **Elytra Swapper** is a Minecraft Fabric mod that allows players to quickly swap between an Elytra and a Chestplate.
 
+## Sponsored: RealisticNode
+
+[![RealisticNode: 10% off with code FLOATWEB](.github/sponsor/realisticnode.png)](https://realisticnode.com/floatweb)
+
+Want a server to play on with friends? [RealisticNode](https://realisticnode.com/floatweb) sponsors this mod. Use **[this link](https://realisticnode.com/floatweb)** and the code **FLOATWEB** for 10% off. Going through the link supports the mod at no extra cost to you.
+
 ## Features
 
 - **Elytra and Chestplate Swapping**: Seamlessly swap between an Elytra and a Chestplate with a configurable keybinding.
