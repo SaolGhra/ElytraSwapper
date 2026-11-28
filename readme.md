@@ -40,4 +40,4 @@ Want a server to play on with friends? [RealisticNode](https://realisticnode.com
 
 ## License
 
-See [LICENSE.txt](LICENSE.txt).
+All rights reserved. See [LICENSE.txt](LICENSE.txt).
