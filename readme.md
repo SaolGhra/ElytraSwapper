@@ -1,6 +1,8 @@
 # Elytra Swapper
 
-**Elytra Swapper** is a Minecraft Fabric mod that allows players to quickly swap between an Elytra and a Chestplate.
+**One key. Wings on, wings off.**
+
+Stop digging through your inventory mid-flight. Press one key and Elytra Swapper swaps the Elytra and your chestplate in the chest slot, straight from your inventory or hotbar. Land, press it again, and your armour is back on before the mob gets a swing in.
 
 ## Sponsored: RealisticNode
 
@@ -8,33 +10,34 @@
 
 Want a server to play on with friends? [RealisticNode](https://realisticnode.com/floatweb) sponsors this mod. Use **[this link](https://realisticnode.com/floatweb)** and the code **FLOATWEB** for 10% off. Going through the link supports the mod at no extra cost to you.
 
-## Features
+## What it does
 
-- **Elytra and Chestplate Swapping**: Seamlessly swap between an Elytra and a Chestplate with a configurable keybinding.
-- **Customizable Keybinding**: Set your preferred key for swapping in Minecraft's controls settings.
-- **Enhanced Compatibility**: Improved functionality and compatibility with various Minecraft versions.
+- **Wearing a chestplate?** It puts your Elytra on.
+- **Wearing the Elytra?** It puts your chestplate back on.
+- **Chest slot empty?** It equips your Elytra.
+- Works with **any chest armour**, leather to netherite, including modded chest armour.
+- Looks through your **main inventory, offhand and hotbar**, so the Elytra does not need to be on your hotbar.
+- If what it needs is not there, it does nothing.
 
-## Installation
+## Works anywhere
 
-1. **Install Fabric Loader**:
-    - Download and install Fabric Loader from [Fabric's official website](https://fabricmc.net/use/).
+- **Client side only.** Servers do not need it installed, so it works on vanilla servers and Realms too.
+- The swap uses normal inventory clicks, exactly as if you did it by hand, so the server stays in charge of your inventory.
+- **Fabric, Quilt and NeoForge**, from Minecraft **1.20 to 26.3**.
 
-2. **Install Fabric API**:
-    - Download the Fabric API from [CurseForge](https://www.curseforge.com/minecraft/mc-mods/fabric-api) or [Modrinth](https://modrinth.com/mod/fabric-api).
+## How to use it
 
-3. **Add Elytra Swapper**:
-    - Download the latest version of Elytra Swapper from the [Releases page](https://github.com/SaolGhra/ElytraSwapper/releases).
-    - Place the JAR file into the `mods` folder in your Minecraft directory.
+1. Install the mod (Fabric and Quilt also need [Fabric API](https://modrinth.com/mod/fabric-api)).
+2. Press **`` ` ``** (the key under Esc) to swap.
+3. Want a different key? Change "Change Elytra/Chestplate" under **Options > Controls > Key Binds > Miscellaneous**.
 
-4. **Launch Minecraft**:
-    - Start Minecraft using the Fabric profile. The mod should be active.
+## Links
 
-## Configuration
+- Download: [Modrinth](https://modrinth.com/mod/elytra-swapper) or [Releases](https://github.com/SaolGhra/ElytraSwapper/releases)
+- Bugs and ideas: [Issues](https://github.com/SaolGhra/ElytraSwapper/issues)
+- Questions and suggestions: [Discord](https://discord.com/invite/BKdUzDfatf)
+- Also by me: [Armor HUD](https://modrinth.com/mod/armor-hud), see your armour's durability at a glance.
 
-- **Keybinding**: By default, the key for swapping between Elytra and Chestplate is the grave accent (`` ` ``). You can customize this keybinding in Minecraft's controls settings under the "Elytra Swapper" category.
+## License
 
-## Usage
-
-1. **Equip Elytra or Chestplate**: Ensure that either an Elytra or a Chestplate is equipped in your inventory.
-2. **Press the Keybinding**: Press the configured key to swap between the Elytra and Chestplate.
-
+See [LICENSE.txt](LICENSE.txt).
