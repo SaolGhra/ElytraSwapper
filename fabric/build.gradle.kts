@@ -124,4 +124,15 @@ publishMods {
         minecraftVersions.add(stonecutter.current.version)
         requires("fabric-api")
     }
+    curseforge {
+        projectId.set("1838453")
+        accessToken.set(providers.environmentVariable("CURSEFORGE_TOKEN"))
+        minecraftVersions.add(stonecutter.current.version)
+        javaVersions.add(java.targetCompatibility)
+        // Client-side only: the swap happens on the client and the mod does nothing on a server.
+        clientRequired.set(true)
+        serverRequired.set(false)
+        // Same dependency as the modrinth {} block above; CurseForge uses the same slug.
+        requires("fabric-api")
+    }
 }

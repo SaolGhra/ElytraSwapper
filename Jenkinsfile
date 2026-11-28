@@ -102,6 +102,8 @@ pipeline {
                 description: 'Included in the release when approved: GitHub release with every jar.')
         booleanParam(name: 'PUBLISH_MODRINTH', defaultValue: true,
                 description: 'Included in the release when approved: upload every jar to Modrinth.')
+        booleanParam(name: 'PUBLISH_CURSEFORGE', defaultValue: true,
+                description: 'Included in the release when approved: upload every jar to CurseForge.')
         text(name: 'CHANGELOG', defaultValue: '',
                 description: 'Optional. Pre-fills the release notes box you are shown when you ' +
                         'approve the release — you can still edit them there, and a build ' +
@@ -258,7 +260,7 @@ pipeline {
                             parameters: [text(name: 'RELEASE_NOTES',
                                     defaultValue: params.CHANGELOG ?: '',
                                     description: 'Release notes. Used as the GitHub release body ' +
-                                            'and as the Modrinth changelog on all 44 uploads. ' +
+                                            'and as the Modrinth and CurseForge changelog on every upload. ' +
                                             'Markdown. Leave blank for a bare version line.')]
                         )
                     }
@@ -330,10 +332,28 @@ PY
                         . ./ci-env.sh
                         # Same one-version-per-invocation rule as the build, for the same reason.
                         # Same empty-string-means-everything fallback as buildMatrix.sh.
-                        ./publishMatrix.sh "$TARGET_VERSION"
+                        PUBLISH_PLATFORM=modrinth ./publishMatrix.sh "$TARGET_VERSION"
                     '''
                 }
                 script { notify('Modrinth publish done', 'every version uploaded', 'white_check_mark') }
+            }
+        }
+
+        // Same shape as Publish to Modrinth, one platform per stage: only this platform's token is
+        // bound and publishMatrix.sh runs only its task, so neither stage uploads to the other.
+        stage('Publish to CurseForge') {
+            when { expression { return env.DO_RELEASE == 'true' && params.PUBLISH_CURSEFORGE } }
+            steps {
+                script { notify('Publishing to CurseForge…', 'uploading the matrix', 'rocket') }
+                writeFile file: 'build/changelog.md', text: env.RELEASE_NOTES ?: ''
+                withToken('curseforge-token', 'CURSEFORGE_TOKEN') {
+                    sh '''
+                        set -e
+                        . ./ci-env.sh
+                        PUBLISH_PLATFORM=curseforge ./publishMatrix.sh "$TARGET_VERSION"
+                    '''
+                }
+                script { notify('CurseForge publish done', 'every version uploaded', 'white_check_mark') }
             }
         }
     }

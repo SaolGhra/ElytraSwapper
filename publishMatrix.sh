@@ -1,18 +1,26 @@
 #!/usr/bin/env bash
-# Publishes every built version to Modrinth, one Gradle invocation per Minecraft version.
+# Publishes every built version to one platform, one Gradle invocation per Minecraft version.
+# PUBLISH_PLATFORM picks it: modrinth (the default) or curseforge. Jenkins runs each platform from
+# its own stage with only that platform's token bound, so one stage never uploads to the other.
 #
 # Same one-version-per-invocation rule as buildMatrix.sh, and for the same reason: Stonecutter
 # rewrites a single physical copy of src/ as the active version changes, so anything that switches
 # versions mid-invocation races it.
 #
-# Requires MODRINTH_TOKEN in the environment. Without it the publish plugin runs dry and uploads
+# Requires that platform's token (MODRINTH_TOKEN or CURSEFORGE_TOKEN) in the environment. Without it the publish plugin runs dry and uploads
 # nothing, which is the safe default — a missing credential should not silently look like success,
 # so this refuses up front instead.
 set -uo pipefail
 cd "$(dirname "$0")"
 
-if [[ -z "${MODRINTH_TOKEN:-}" ]]; then
-    echo "!! MODRINTH_TOKEN is not set — refusing to run a publish that would upload nothing"
+PLATFORM="${PUBLISH_PLATFORM:-modrinth}"
+case "$PLATFORM" in
+    modrinth)   TOKEN_VAR=MODRINTH_TOKEN;   TASK=publishModrinth ;;
+    curseforge) TOKEN_VAR=CURSEFORGE_TOKEN; TASK=publishCurseforge ;;
+    *) echo "!! unknown PUBLISH_PLATFORM '$PLATFORM' (modrinth or curseforge)"; exit 1 ;;
+esac
+if [[ -z "${!TOKEN_VAR:-}" ]]; then
+    echo "!! $TOKEN_VAR is not set — refusing to run a publish that would upload nothing"
     exit 1
 fi
 
@@ -39,19 +47,19 @@ for v in "${VERSIONS[@]}"; do
         echo "  !! could not make $v active"; FAIL+=("$v:set-active"); continue
     fi
 
-    targets=(":fabric:$v:publishMods")
-    neoforge_supported "$v" && targets+=(":neoforge:$v:publishMods")
+    targets=(":fabric:$v:$TASK")
+    neoforge_supported "$v" && targets+=(":neoforge:$v:$TASK")
 
     if "${GRADLE[@]}" "${targets[@]}"; then
-        echo "  -- $v published"; PASS+=("$v")
+        echo "  -- $v published to $PLATFORM"; PASS+=("$v")
     else
         echo "  !! $v FAILED"; FAIL+=("$v")
     fi
 done
 
 echo
-echo "publish: ${#PASS[@]} succeeded, ${#FAIL[@]} failed"
-# Deliberately fails loudly on a partial publish: half a release on Modrinth is worse than none,
+echo "publish ($PLATFORM): ${#PASS[@]} succeeded, ${#FAIL[@]} failed"
+# Deliberately fails loudly on a partial publish: half a release on a platform is worse than none,
 # and it needs someone to look rather than being retried blindly.
 [[ ${#FAIL[@]} -gt 0 ]] && { printf 'failed: %s\n' "${FAIL[*]}"; exit 1; }
 exit 0
