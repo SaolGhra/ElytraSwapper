@@ -3,14 +3,14 @@ plugins {
     // Both loom plugin IDs are declared here and applied per-node in build.gradle.kts. 26.1+ ships
     // unobfuscated Minecraft with no mappings of any kind, which needs `loom-no-remap`; everything
     // 1.21.11 and older is obfuscated and needs `loom-remap`. One plugin VERSION serves both.
-    id("dev.architectury.loom-remap") version "1.17.491" apply false
-    id("dev.architectury.loom-no-remap") version "1.17.491" apply false
+    id("dev.architectury.loom-remap") version "1.17.495" apply false
+    id("dev.architectury.loom-no-remap") version "1.17.495" apply false
     id("architectury-plugin") version "3.5.169" apply false
     id("com.github.johnrengelman.shadow") version "8.1.1" apply false
     id("me.modmuss50.mod-publish-plugin") version "0.8.4" apply false
 }
 
-stonecutter active "26.3" /* [SC] DO NOT EDIT */
+stonecutter active "26.4" /* [SC] DO NOT EDIT */
 
 // There are deliberately no chiseled build/publish tasks here.
 //

@@ -27,7 +27,7 @@ import net.minecraft.world.inventory.ContainerInput;
 /**
  * Swaps a worn Elytra for a Chestplate and back.
  *
- * Only two things here vary across Minecraft 1.20 - 26.3: how an Elytra/Chestplate is recognised
+ * Only two things here vary across Minecraft 1.20 - 26.4: how an Elytra/Chestplate is recognised
  * (1.21.2 replaced the ElytraItem/ArmorItem classes with data components) and the name of the
  * container-click API (26.1 renamed ClickType to ContainerInput). Everything else — the Inventory
  * slot constants, getItemBySlot, getInventory().getItem — is identical across the whole range.
