@@ -80,6 +80,52 @@ def notify(String title, String message, String tags = 'gear', String priority =
     }
 }
 
+// notify() plus a file attached (the automatic release notice carries the whole diff). Falls back
+// to putting the start of the file in the message if the server refuses the attachment.
+def notifyWithFile(String title, String message, String file, String tags = 'gear', String priority = 'default') {
+    if (!params.NOTIFY_URL?.trim()) { return }
+    withEnv(["NTFY_TITLE=${title}", "NTFY_BODY=${message}", "NTFY_TAGS=${tags}", "NTFY_PRIO=${priority}",
+             "NTFY_FILE=${file}", "NTFY_URL=${params.NOTIFY_URL}"]) {
+        sh '''
+            CODE=$(curl -sS -o /dev/null -w '%{http_code}' -T "$NTFY_FILE" \
+                -H "Title: $NTFY_TITLE" -H "Tags: $NTFY_TAGS" -H "Priority: $NTFY_PRIO" \
+                -H "Filename: $(basename "$NTFY_FILE")" \
+                -H "Message: $(printf '%s' "$NTFY_BODY" | tr '\n' ' ')" \
+                "$NTFY_URL" 2>/dev/null || echo 000)
+            if [ "$CODE" != 200 ]; then
+                echo "ntfy refused the attachment ($CODE); sending it inline"
+                { printf '%s\n\n' "$NTFY_BODY"; head -c 3000 "$NTFY_FILE"; } > build/ntfy-body.txt
+                curl -sS -X POST -H "Title: $NTFY_TITLE" -H "Tags: $NTFY_TAGS" -H "Priority: $NTFY_PRIO" \
+                    --data-binary @build/ntfy-body.txt "$NTFY_URL" >/dev/null 2>&1 || true
+            fi
+        '''
+    }
+}
+
+// The first line that says why a build went red, from the logs the stages tee into build/. Order is
+// the pipeline's own: a compile error, a failed unit test, the jar audit, then the swap check.
+def failingLine() {
+    return sh(returnStdout: true, script: '''
+        L=""
+        [ -f build/matrix.log ] && L=$(grep -m1 -E '\\.java:[0-9]+: error:|^\\* What went wrong|!! .* FAILED' -A1 build/matrix.log | tr '\n' ' ')
+        [ -z "$L" ] && [ -f build/unit.log ] && L=$(grep -m1 -E 'FAILED|error:' build/unit.log)
+        [ -z "$L" ] && [ -f build/audit.txt ] && L=$(grep -m1 -E '!!|failed' build/audit.txt)
+        [ -z "$L" ] && [ -f build/swap-check.txt ] && L=$(grep -m1 '  FAIL ' build/swap-check.txt)
+        printf '%s' "${L:-see the console}" | cut -c1-300
+    ''').trim()
+}
+
+// RELEASE_REF instead of the job branch, for the automatic release. poll:false and changelog:false
+// so this checkout never becomes what pollSCM watches.
+def checkoutReleaseRef() {
+    def ref = params.RELEASE_REF?.trim()
+    if (!ref) { return }
+    checkout(poll: false, changelog: false, scm: [$class: 'GitSCM',
+        branches: [[name: "refs/heads/${ref}"]],
+        userRemoteConfigs: [[url: 'https://github.com/SaolGhra/ElytraSwapper.git', credentialsId: 'github-token']]])
+    sh 'git log -1 --format="building %h %s"'
+}
+
 pipeline {
     agent { label 'linux' }
 
@@ -110,6 +156,24 @@ pipeline {
                         'triggered by a push never passes through this field at all.')
         string(name: 'NOTIFY_URL', defaultValue: 'https://notify.saolghra.co.uk/builds',
                 description: 'ntfy topic for progress notifications. Empty disables them.')
+
+        string(name: 'TARGET_LOADERS', defaultValue: '',
+                description: 'Space-separated loaders to build, check and publish ("neoforge" for a ' +
+                        'NeoForge catch-up). Blank means both. Set by elytra-swapper-version-scan.')
+        booleanParam(name: 'RUN_SWAP_CHECK', defaultValue: false,
+                description: 'Boot the real client under Xvfb for TARGET_VERSION (or the newest version) ' +
+                        'on each loader, have the verify build run the swap and check the saved player ' +
+                        'wears the elytra. Always ' +
+                        'on for AUTO_RELEASE.')
+        string(name: 'RELEASE_REF', defaultValue: '',
+                description: 'Build this branch instead of the one the job checks out. Set by ' +
+                        'elytra-swapper-version-scan to the auto/mc-<ver> branch it pushed. Empty for a normal run.')
+        booleanParam(name: 'AUTO_RELEASE', defaultValue: false,
+                description: 'Set by elytra-swapper-version-scan for a new Minecraft version: no Release? ' +
+                        'prompt, the swap check runs and is rerun once if it fails, and once published ' +
+                        'the job branch is fast-forwarded onto the release. Any red stops it before publishing.')
+        booleanParam(name: 'PUBLISH_DRY_RUN', defaultValue: false,
+                description: 'Run everything up to and including the Release? decision, then publish nothing.')
     }
 
     options {
@@ -122,6 +186,10 @@ pipeline {
     environment {
         _JAVA_OPTIONS = '-Xmx3G -Xms512M'
         TARGET_VERSION = "${params.TARGET_VERSION}"
+        // Read by buildMatrix.sh, publishMatrix.sh and the swap check. Blank TARGET_LOADERS: both.
+        LOADERS = "${params.TARGET_LOADERS?.trim() ?: 'fabric neoforge'}"
+        // The branch this job builds and releases from; the automatic release lands onto it.
+        RELEASE_BRANCH = 'master'
     }
 
     triggers { pollSCM('H/5 * * * *') }
@@ -129,7 +197,22 @@ pipeline {
     stages {
         stage('Provision JDK') {
             steps {
-                script { notify("ElytraSwapper #${env.BUILD_NUMBER} started", 'build + verify', 'hammer') }
+                script {
+                    notify("ElytraSwapper #${env.BUILD_NUMBER} started",
+                           params.RELEASE_REF?.trim() ? "build + verify ${params.RELEASE_REF}" : 'build + verify', 'hammer')
+                    // The swap check runs from this job branch's ci/, whatever tree RELEASE_REF holds.
+                    sh 'rm -rf "$WORKSPACE@ci" && cp -r ci "$WORKSPACE@ci"'
+                    env.CI = "${env.WORKSPACE}@ci"
+                    checkoutReleaseRef()
+                    // The automatic release fast-forwards the job branch onto the commit it just
+                    // published, and that push starts this job again. That commit carries an
+                    // "Auto-release:" trailer; a run on it has nothing left to check or publish.
+                    env.ALREADY_RELEASED = (!params.AUTO_RELEASE && sh(returnStatus: true,
+                            script: "git log -1 --format=%B | grep -q '^Auto-release: '") == 0) ? 'true' : 'false'
+                    if (env.ALREADY_RELEASED == 'true') {
+                        echo 'HEAD was published by the automatic release; skipping the swap check and Release?'
+                    }
+                }
                 // The matrix spans Java 17 (1.20-1.20.4), 21 (1.20.5-1.21.11) and 25 (26.x). Gradle
                 // provisions the per-node compilers itself via the foojay resolver; this only has to
                 // supply a JVM new enough to RUN Gradle 9.5, which means 25.
@@ -156,6 +239,8 @@ pipeline {
                 retry(2) {
                     sh '''
                         set -e
+                        set -o pipefail
+                        mkdir -p build
                         . ./ci-env.sh
                         # One Gradle invocation per Minecraft version. NOT chiseledBuild: Stonecutter
                         # rewrites a single physical copy of src/ as the active version changes, and
@@ -165,7 +250,7 @@ pipeline {
                         # An empty TARGET_VERSION is exactly what buildMatrix.sh already treats as
                         # "build everything" (its own args-or-ALL_VERSIONS fallback), so this is safe
                         # to pass unconditionally rather than branching on whether it was set.
-                        ./buildMatrix.sh "$TARGET_VERSION"
+                        ./buildMatrix.sh "$TARGET_VERSION" 2>&1 | tee build/matrix.log
                     '''
                 }
                 script {
@@ -189,11 +274,12 @@ pipeline {
                     #
                     # Each node compiles the shared sources, so its version must be made active
                     # first or Stonecutter has the wrong era materialised on disk.
+                    set -o pipefail
                     for v in 1.20.1 1.21.11; do
                         echo "--- unit tests on $v"
-                        ./gradlew --console=plain -q "Set active project to $v"
-                        ./gradlew --console=plain ":$v:cleanTest" ":$v:test" --stacktrace
-                    done
+                        ./gradlew --console=plain -q "Set active project to $v" || exit 1
+                        ./gradlew --console=plain ":$v:cleanTest" ":$v:test" --stacktrace || exit 1
+                    done 2>&1 | tee build/unit.log
                 '''
             }
             post {
@@ -218,6 +304,15 @@ pipeline {
                         cat build/audit.txt
                         exit 1
                     fi
+                    # The in-game check's verify hook must never ship. It is compiled in only with
+                    # -Pelytra.verify=true; refuse any built jar that carries it.
+                    for jar in build/libs/*/*/*.jar; do
+                        LIST=$(jar tf "$jar") || { echo "!! cannot list $jar"; exit 1; }
+                        if printf '%s\n' "$LIST" | grep -q 'ElytraSwapperVerifyHook'; then
+                            echo "!! $jar carries the verify hook" | tee -a build/audit.txt
+                            exit 1
+                        fi
+                    done
                 '''
                 script {
                     def line = sh(script: "grep -E '^audit:' build/audit.txt | tail -1 || true",
@@ -230,6 +325,49 @@ pipeline {
             post { always { archiveArtifacts artifacts: 'build/audit.txt', allowEmptyArchive: true } }
         }
 
+        // The in-game swap check (ci/verify/swap_ingame.sh): the real client, under Xvfb, in a world
+        // whose player wears a chestplate and carries an elytra; the verify build runs the swap, saves
+        // and quits, and the saved player must be wearing the elytra. One rerun per failing node (software GL is slow and a
+        // world load can miss the window); a second failure stands.
+        stage('Swap check') {
+            when { expression { return (params.RUN_SWAP_CHECK || params.AUTO_RELEASE) && env.ALREADY_RELEASED != 'true' } }
+            steps {
+                sh '''
+                    set -e
+                    if ! command -v Xvfb >/dev/null 2>&1 || ! command -v python3 >/dev/null 2>&1; then
+                        apt-get update -qq
+                        apt-get install -y -qq python3 xvfb openbox \
+                            libgl1-mesa-dri libglu1-mesa libegl1 libegl-mesa0 \
+                            libxext6 libxrender1 libxtst6 libxi6 libxrandr2 \
+                            libxcursor1 libxinerama1 libxxf86vm1 >/dev/null
+                    fi
+                    . ./ci-env.sh
+                    MC="${TARGET_VERSION:-$(ls versions | sort -V | tail -1)}"
+                    : > build/swap-check.txt
+                    for L in $LOADERS; do
+                        if [ "$L" = neoforge ] && grep -q '^deps.neoforge=\\[UNSUPPORTED\\]' "versions/$MC/gradle.properties"; then
+                            continue
+                        fi
+                        bash "$CI/verify/swap_ingame.sh" "$L" "$MC" 2>&1 | tee build/swap-node.txt || true
+                        if grep -q '  FAIL ' build/swap-node.txt || ! grep -q '  PASS ' build/swap-node.txt; then
+                            echo "swap check failed on $L $MC; rerunning it once"
+                            sed 's/^/  (first attempt) /' build/swap-node.txt >> build/swap-attempts.txt
+                            bash "$CI/verify/swap_ingame.sh" "$L" "$MC" 2>&1 | tee build/swap-node.txt || true
+                        fi
+                        cat build/swap-node.txt >> build/swap-check.txt
+                    done
+                    echo "--- swap check"; grep -E '  (PASS|FAIL) ' build/swap-check.txt
+                    ! grep -q '  FAIL ' build/swap-check.txt && grep -q '  PASS ' build/swap-check.txt
+                '''
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'build/swap-check.txt,build/swap-attempts.txt,build/swap-check/*.log',
+                                     allowEmptyArchive: true
+                }
+            }
+        }
+
         stage('Archive') {
             steps {
                 archiveArtifacts artifacts: 'build/libs/**/*.jar', fingerprint: true,
@@ -239,10 +377,25 @@ pipeline {
 
         // Everything above has passed by the time we get here. Ask, rather than assuming.
         stage('Release?') {
-            when { expression { return params.ASK_TO_RELEASE } }
+            when { expression { return (params.ASK_TO_RELEASE || params.AUTO_RELEASE) && env.ALREADY_RELEASED != 'true' } }
             steps {
                 script {
                     def jars = sh(script: 'ls build/libs/*/*/*.jar 2>/dev/null | wc -l', returnStdout: true).trim()
+                    env.RELEASE_JAR_COUNT = jars
+                    // The automatic release: a new Minecraft version that built and passed the unit
+                    // tests, the jar audit and the swap check is released with no approval tap. Each
+                    // of those stages fails the build on red, so reaching this line is the approval.
+                    if (params.AUTO_RELEASE) {
+                        env.RELEASE_NOTES = params.CHANGELOG ?: ''
+                        env.DO_RELEASE = params.PUBLISH_DRY_RUN ? 'false' : 'true'
+                        if (params.PUBLISH_DRY_RUN) {
+                            echo "PUBLISH_DRY_RUN: approved automatically, would publish ${jars} jars (${env.TARGET_VERSION} ${env.LOADERS}); publishing nothing"
+                            notify('[dry run] ElytraSwapper would release now',
+                                   "${jars} jars (${env.TARGET_VERSION} ${env.LOADERS}) passed every check. Nothing published. ${env.BUILD_URL}",
+                                   'test_tube')
+                        }
+                        return
+                    }
                     notify("Ready to release — approval needed",
                            "${jars} jars built and verified. ${env.BUILD_URL}input", 'question', 'high')
                     // The changelog is collected HERE rather than only as a build parameter. A
@@ -265,13 +418,14 @@ pipeline {
                         )
                     }
                     env.RELEASE_NOTES = notes ?: ''
-                    env.DO_RELEASE = 'true'
+                    env.DO_RELEASE = params.PUBLISH_DRY_RUN ? 'false' : 'true'
                 }
             }
         }
 
         stage('Publish to GitHub') {
-            when { expression { return env.DO_RELEASE == 'true' && params.PUBLISH_GITHUB } }
+            // Never on AUTO_RELEASE: GitHub releases are per mod.version, and its tag already exists.
+            when { expression { return env.DO_RELEASE == 'true' && params.PUBLISH_GITHUB && !params.AUTO_RELEASE } }
             steps {
                 script { notify('Publishing to GitHub…', 'release for the current mod version', 'rocket') }
                 // Through a file, not the command line: release notes are multi-line and contain
@@ -356,6 +510,42 @@ PY
                 script { notify('CurseForge publish done', 'every version uploaded', 'white_check_mark') }
             }
         }
+
+        // The automatic release built RELEASE_REF (auto/mc-<ver>), not the job branch. Once it is
+        // published, fast-forward the job branch onto it so the next routine push builds on the
+        // released code, and send the owner the whole diff. Fast-forward only: if the branch moved in
+        // the meantime this refuses, and the merge is left to a human. Skipped in a dry run.
+        stage('Land the release') {
+            when { expression { return params.AUTO_RELEASE && params.RELEASE_REF?.trim() &&
+                    (env.DO_RELEASE == 'true' || params.PUBLISH_DRY_RUN) } }
+            steps {
+                script {
+                    def target = env.RELEASE_BRANCH
+                    sh "git diff origin/${target}...HEAD > build/release-${env.BUILD_NUMBER}.diff"
+                    archiveArtifacts artifacts: "build/release-${env.BUILD_NUMBER}.diff"
+                    def landed = 'not landed (dry run)'
+                    if (!params.PUBLISH_DRY_RUN) {
+                        withToken('github-token', 'GH_TOKEN') {
+                            withEnv(["TARGET=${target}"]) {
+                                def rc = sh(returnStatus: true, script: '''
+                                    set +x
+                                    git push -q "https://x-access-token:$GH_TOKEN@github.com/SaolGhra/ElytraSwapper.git" "HEAD:refs/heads/$TARGET"
+                                ''')
+                                landed = rc == 0 ? "fast-forwarded ${target}" :
+                                        "could NOT fast-forward ${target} (it moved); merge ${params.RELEASE_REF} by hand"
+                            }
+                        }
+                    }
+                    notifyWithFile((params.PUBLISH_DRY_RUN ? '[dry run] ' : '') +
+                                   "ElytraSwapper released automatically: ${env.TARGET_VERSION} (${env.LOADERS})",
+                                   "${env.RELEASE_JAR_COUNT} jars " +
+                                   (params.PUBLISH_DRY_RUN ? 'passed every check; nothing was published. ' :
+                                                             'published to Modrinth and CurseForge. ') +
+                                   "${landed}. The whole diff is attached. ${env.BUILD_URL}",
+                                   "build/release-${env.BUILD_NUMBER}.diff", 'tada', 'high')
+                }
+            }
+        }
     }
 
     post {
@@ -366,11 +556,22 @@ PY
             }
         }
         failure {
-            script { notify("ElytraSwapper #${env.BUILD_NUMBER} FAILED", "${env.BUILD_URL}", 'rotating_light', 'high') }
+            script {
+                def why = failingLine()
+                notify(params.AUTO_RELEASE ?
+                               "ElytraSwapper auto-release STOPPED (${params.RELEASE_REF}): nothing published" :
+                               "ElytraSwapper #${env.BUILD_NUMBER} FAILED",
+                       "${why}\n${env.BUILD_URL}console", 'rotating_light', 'high')
+            }
         }
         aborted {
             script { notify("ElytraSwapper #${env.BUILD_NUMBER} not released", 'release declined or timed out', 'no_entry') }
         }
-        always { cleanWs() }
+        // cleanup, not always: post conditions run always-first, and the failure notice above reads
+        // the logs under build/.
+        cleanup {
+            sh 'rm -rf "$WORKSPACE@ci"'
+            cleanWs()
+        }
     }
 }

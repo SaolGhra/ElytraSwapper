@@ -1,0 +1,599 @@
+// ElytraSwapper, new-Minecraft-version scanner. Modelled on Armor HUD's.
+//
+// SEPARATE from the root `Jenkinsfile`, which is the build/verify/publish pipeline. This one never
+// builds the whole matrix for release, never publishes and never touches mod.version. Wire it up as
+// its own Jenkins job (setup notes at the bottom of this file).
+//
+// What it does, once a day:
+//
+//   1. Ask Fabric and NeoForge what Minecraft versions they have released for, and compare that
+//      with the `versions/<mc>/` directories in this repo.
+//   2. For anything missing: scaffold `versions/<mc>/gradle.properties` with real, resolved pins and
+//      add the version to settings.gradle.kts's `versions(...)` list(s).
+//   3. Build ONLY the new version (./buildMatrix.sh <mc>). If that fails, bump Architectury Loom (and
+//      the Architectury plugin) to the newest release and build again.
+//   4. Still failing: the porting step (ci/port.sh) ports the code in a throwaway container with no
+//      credentials but its own, and hands back a patch. The pipeline checks the patch only touches
+//      what a port may touch (ci/port_guard.sh), rebuilds and unit-tests it itself, and proves every
+//      older version still builds to the same mod (ci/jar_equiv.py).
+//   5. Push one commit to `auto/mc-<mc>` and start the "Elytra Swapper" job on it with AUTO_RELEASE:
+//      the new version only, unit tests, jar audit, the in-game swap check (one rerun), then publish
+//      to Modrinth and CurseForge with no prompt.
+//
+// Any red anywhere stops that version, pushes nothing that was not already pushed, publishes nothing,
+// and sends an ntfy alert with the line that failed.
+
+// Posts one ntfy notification; never fails the build. Same shape as the root Jenkinsfile's: every
+// value goes through the environment, and the 'ntfy-token' credential is used when it exists.
+def postNotify(String title, String message, String tags, String priority) {
+    withEnv(["NTFY_TITLE=${title}", "NTFY_BODY=${message}", "NTFY_TAGS=${tags}",
+             "NTFY_PRIO=${priority}", "NTFY_URL=${params.NOTIFY_URL}"]) {
+        sh '''
+            if [ -n "${NTFY_TOKEN:-}" ]; then set -- -H "Authorization: Bearer $NTFY_TOKEN"; else set --; fi
+            code=$(curl -sS -o /dev/null -w '%{http_code}' -X POST "$@" \
+                -H "Title: $NTFY_TITLE" -H "Tags: $NTFY_TAGS" -H "Priority: $NTFY_PRIO" \
+                -d "$NTFY_BODY" "$NTFY_URL" 2>/dev/null || echo "000")
+            case "$code" in 2*) ;; *) echo "ntfy: HTTP $code from $NTFY_URL" ;; esac
+        '''
+    }
+}
+
+def notify(String title, String message, String tags = 'mag', String priority = 'default') {
+    if (!params.NOTIFY_URL?.trim()) { return }
+    try {
+        withCredentials([string(credentialsId: 'ntfy-token', variable: 'NTFY_TOKEN')]) {
+            postNotify(title, message, tags, priority)
+        }
+    } catch (Exception e) {
+        postNotify(title, message, tags, priority)
+    }
+}
+
+// github-token may be stored as Secret text or Username/Password; expose the secret either way.
+def withToken(String credentialsId, String variable, Closure body) {
+    try {
+        withCredentials([string(credentialsId: credentialsId, variable: variable)]) { body() }
+    } catch (Exception e) {
+        withCredentials([usernamePassword(credentialsId: credentialsId,
+                usernameVariable: "${variable}_USER", passwordVariable: variable)]) { body() }
+    }
+}
+
+// The lines worth reading from a failed build: javac errors, else Gradle's "What went wrong", else
+// the tail.
+def compileErrors(String mc) {
+    return sh(returnStdout: true, script: """
+        LOG=build/nodebuild-${mc}.log
+        [ -f "\$LOG" ] || { echo '(no build log: failed before Gradle ran)'; exit 0; }
+        ERR=\$(grep -E '\\.java:[0-9]+: error:' "\$LOG" | head -12)
+        [ -n "\$ERR" ] || ERR=\$(sed -n '/^\\* What went wrong:/,/^\\* Try:/p' "\$LOG" | grep -v '^\\* Try:' | head -14)
+        [ -n "\$ERR" ] || ERR=\$(tail -20 "\$LOG")
+        printf '%s\\n' "\$ERR"
+    """).trim()
+}
+
+// Put the Stonecutter active version back to the one the base commit has. buildMatrix.sh leaves the
+// version it built active, and that line (plus the src/ it materialises) must not reach the commit.
+def restoreActive() {
+    sh '''
+        . ./ci-env.sh
+        ./gradlew --console=plain -q "Set active project to $BASE_ACTIVE"
+        [ "$(sed -n 's/^stonecutter active "\\([^"]*\\)".*/\\1/p' stonecutter.gradle.kts)" = "$BASE_ACTIVE" ]
+    '''
+}
+
+// Build only this version, for only these loaders, and check its jars are real.
+def buildNodes(String mc, String loaders) {
+    withEnv(["MC=${mc}", "LOADERS=${loaders}"]) {
+        def rc = sh(returnStatus: true, script: '''
+            set -e
+            set -o pipefail
+            . ./ci-env.sh
+            ./buildMatrix.sh "$MC" 2>&1 | tee "build/nodebuild-$MC.log"
+            VERSION=$(grep -E '^mod\\.version=' gradle.properties | cut -d= -f2)
+            FOUND=0
+            for L in $LOADERS; do
+                for jar in build/libs/$VERSION/$L/*+$MC.jar; do
+                    [ -f "$jar" ] || continue
+                    SIZE=$(wc -c < "$jar")
+                    CLASSES=$(unzip -l "$jar" | grep -c '\\.class' || true)
+                    echo "  $(basename "$jar") ${SIZE}b ${CLASSES} classes"
+                    [ "$CLASSES" -gt 3 ] || { echo "!! $jar looks empty" | tee -a "build/nodebuild-$MC.log"; exit 1; }
+                    FOUND=$((FOUND+1))
+                done
+            done
+            [ "$FOUND" -gt 0 ] || { echo "!! no jars produced for $MC" | tee -a "build/nodebuild-$MC.log"; exit 1; }
+            echo "$FOUND non-empty jar(s) for $MC"
+        ''')
+        restoreActive()
+        return rc == 0
+    }
+}
+
+// Stop this version: no branch, no release, and an ntfy alert carrying the reason.
+def stopVersion(String mc, String reason, String detail) {
+    archiveArtifacts artifacts: "build/nodebuild-${mc}.log,build/port/**,build/unit.log,build/older-nodes.txt",
+                     allowEmptyArchive: true
+    notify("Elytra MC ${mc}: no release (${reason})",
+           "${detail ?: ''}\n\nNothing was pushed or published.\n${env.BUILD_URL}console",
+           'construction', 'high')
+    env.VERSION_STOPPED = 'true'   // post{failure} then knows the alert already went out
+    sh """
+        git checkout -f ${env.BASE_SHA} >/dev/null 2>&1 || true
+        git clean -fd versions/ >/dev/null 2>&1 || true
+    """
+    error("Minecraft ${mc}: ${reason}")
+}
+
+// The porting step (ci/port.sh), run headless in a throwaway container. Testing hooks: PORT_REPLAY
+// takes the port from an existing commit range instead; PORT_GUARD_TEST edits a CI file after the
+// port so the run must fail on the path check.
+def runPort(String mc, String nodeList) {
+    sh 'mkdir -p build/port'
+    if (params.PORT_REPLAY?.trim()) {
+        def range = params.PORT_REPLAY.trim().split(/\.\./)
+        withEnv(["FROM=${range[0]}", "TO=${range[1]}"]) {
+            // Release housekeeping in the range (mod.version, the hand-kept version lists the matrix
+            // scripts used to carry) is not port work and is left out, and so are the per-version
+            // properties, which the scaffold step owns. Everything else is taken.
+            sh '''
+                set -e
+                git diff --name-only "$FROM" "$TO" -- . ':!Jenkinsfile*' ':!ci' ':!gradle.properties' \
+                    ':!buildMatrix.sh' ':!publishMatrix.sh' ':!ci-env.sh' ':!versions/*/gradle.properties' \
+                    > build/port/replay-paths.txt
+                xargs git checkout "$TO" -- < build/port/replay-paths.txt
+                echo "PORT RESULT: OK (replayed $FROM..$TO)" > build/port/result.txt
+            '''
+        }
+        // A hand port also moved the active version; the porting step must leave it as found.
+        restoreActive()
+    } else {
+        def rc = null
+        try {
+            withCredentials([string(credentialsId: params.PORT_CREDENTIAL_ID, variable: 'CLAUDE_CODE_OAUTH_TOKEN')]) {
+                withEnv(["MC=${mc}", "NODES=${nodeList}", "PORT_TIMEOUT=${params.PORT_TIMEOUT_MIN}m"]) {
+                    rc = sh(returnStatus: true, script: '''
+                        set -e
+                        if ! command -v docker >/dev/null 2>&1; then
+                            curl -fsSL https://download.docker.com/linux/static/stable/x86_64/docker-27.5.1.tgz \
+                                | tar -xz -C /tmp && install /tmp/docker/docker /usr/local/bin/docker
+                        fi
+                        CI_DIR="$CI" bash "$CI/port.sh" "$MC" "$NODES"
+                    ''')
+                }
+            }
+        } catch (err) {
+            if (!"${err}".contains(params.PORT_CREDENTIAL_ID)) { throw err }
+        }
+        if (rc == null) {
+            stopVersion(mc, "${params.PORT_CREDENTIAL_ID} missing",
+                        "The porting step needs the Jenkins secret text credential \"${params.PORT_CREDENTIAL_ID}\" " +
+                        '(the owner\'s setup token for the porting tool). It does not exist.')
+        }
+        archiveArtifacts artifacts: 'build/port/**', allowEmptyArchive: true
+        def result = fileExists('build/port/result.txt') ? readFile('build/port/result.txt').trim() : ''
+        if (rc == 4) { stopVersion(mc, "porting step timed out after ${params.PORT_TIMEOUT_MIN} min", result) }
+        if (rc == 3) { stopVersion(mc, 'porting step needs a decision', result) }
+        if (rc != 0) { stopVersion(mc, "porting step failed (exit ${rc})", result) }
+        sh '''
+            set -e
+            [ -s build/port/port.patch ] || { echo "!! empty patch"; exit 1; }
+            git apply --whitespace=nowarn build/port/port.patch
+        '''
+    }
+    if (params.PORT_GUARD_TEST) {
+        echo 'PORT_GUARD_TEST: editing Jenkinsfile as a misbehaving porting step would; the guard must stop this run'
+        sh "echo '// guard test: written by the porting step' >> Jenkinsfile"
+    }
+    withEnv(["MC=${mc}"]) {
+        if (sh(returnStatus: true, script: '''
+                set -o pipefail
+                bash "$CI/port_guard.sh" "$PORT_BASE" "$MC" 2>&1 | tee build/port/guard.txt''') != 0) {
+            stopVersion(mc, 'GUARD: the port touched paths it may not',
+                        sh(returnStdout: true, script: 'grep -A8 GUARD build/port/guard.txt || true').trim())
+        }
+    }
+    archiveArtifacts artifacts: 'build/port/**', allowEmptyArchive: true
+}
+
+// Every version that existed before must build to the same mod: same classes (javap, so a guard's
+// shifted line numbers do not count), same resources. Built twice, base and now. Skipped when nothing
+// outside versions/<mc>/ and settings.gradle.kts changed, since then no older node's inputs changed.
+def olderNodesUnchanged(String mc) {
+    def touched = sh(returnStdout: true,
+            script: "git diff --name-only ${env.BASE_SHA} -- . ':!versions/${mc}' ':!settings.gradle.kts' ':!gradlew'").trim()
+    if (!touched) {
+        echo 'only versions/ and settings.gradle.kts changed: older nodes are unchanged by construction'
+        return
+    }
+    echo "older-node check over every base version, because these changed:\n${touched}"
+    def rc = sh(returnStatus: true, script: '''
+        set -e
+        set -o pipefail
+        . ./ci-env.sh
+        BASE_TREE="$WORKSPACE@base"
+        rm -rf "$BASE_TREE"; git worktree prune
+        git worktree add -q --detach "$BASE_TREE" "$BASE_SHA"
+        OLDER=$(git ls-tree --name-only "$BASE_SHA" versions/ | sed 's|versions/||' | sort -V | tr '\\n' ' ')
+        echo "older versions: $OLDER"
+        (cd "$BASE_TREE" && chmod +x gradlew buildMatrix.sh && ./buildMatrix.sh $OLDER) > build/older-base.log 2>&1
+        ./buildMatrix.sh $OLDER > build/older-new.log 2>&1
+        VERSION=$(grep -E '^mod\\.version=' gradle.properties | cut -d= -f2)
+        python3 "$CI/jar_equiv.py" "$BASE_TREE/build/libs/$VERSION" "build/libs/$VERSION" | tee build/older-nodes.txt
+    ''')
+    sh 'git worktree remove --force "$WORKSPACE@base" 2>/dev/null || true'
+    restoreActive()
+    if (rc != 0) {
+        stopVersion(mc, 'an older node changed',
+                    sh(returnStdout: true, script: "grep -E 'DIFF|unchanged' build/older-nodes.txt || tail -5 build/older-new.log build/older-base.log").trim())
+    }
+}
+
+pipeline {
+    agent { label 'linux' }
+
+    parameters {
+        string(name: 'BASE_BRANCH', defaultValue: 'master',
+                description: 'Branch the scaffold is based on. The job should check this branch out.')
+        booleanParam(name: 'DRY_RUN', defaultValue: false,
+                description: 'Detect, scaffold, port and test, but push nothing and release nothing.')
+        string(name: 'FORCE_VERSION', defaultValue: '',
+                description: 'Testing: comma-separated versions to treat as missing even though this repo ' +
+                        'has them, to see what the scaffolder would produce. Empty for normal operation.')
+        booleanParam(name: 'RUN_SELFTEST', defaultValue: true,
+                description: 'Before scanning, re-derive every existing node\'s pins from upstream and ' +
+                        'check they still resolve the way the committed files say.')
+        string(name: 'NOTIFY_URL', defaultValue: 'https://notify.saolghra.co.uk/builds',
+                description: 'ntfy topic for notifications. Empty disables them.')
+        string(name: 'PORT_TIMEOUT_MIN', defaultValue: '45',
+                description: 'Wall-clock limit for the porting step, in minutes.')
+        string(name: 'RELEASE_JOB', defaultValue: 'Elytra Swapper',
+                description: 'The job that builds, checks and publishes the new version. Testing: a copy of ' +
+                        'it pointed at the branch under test.')
+        string(name: 'PORT_CREDENTIAL_ID', defaultValue: 'claude-oauth-token',
+                description: 'Jenkins secret text credential holding the porting tool\'s setup token. ' +
+                        'Testing: set it to an id that does not exist to prove a missing token stops the run.')
+
+        // Testing only. Any of these sends the branch to auto-test/mc-<ver> instead of auto/.
+        booleanParam(name: 'PUBLISH_DRY_RUN', defaultValue: false,
+                description: 'Testing: run the whole chain, including the release build, but publish nothing.')
+        string(name: 'BASE_REF', defaultValue: '',
+                description: 'Testing: scan and scaffold as if the repo were at this commit (e.g. a407a64, ' +
+                        'the commit before 26.4 was added). Only the oldest new version is processed. The ' +
+                        'CI scripts still come from this run.')
+        string(name: 'PORT_REPLAY', defaultValue: '',
+                description: 'Testing: instead of running the porting step, take the port from this commit ' +
+                        'range (e.g. a407a64..4e5090e, the hand port of 26.4). Implies FORCE_PORT.')
+        booleanParam(name: 'FORCE_PORT', defaultValue: false,
+                description: 'Testing: run the porting step even if the scaffold already builds.')
+        booleanParam(name: 'PORT_GUARD_TEST', defaultValue: false,
+                description: 'Testing: after the port, edit Jenkinsfile the way a misbehaving porting step ' +
+                        'would. The guard must fail the run.')
+    }
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '60', daysToKeepStr: '365'))
+        // The older-node check builds the whole matrix twice when shared code changed.
+        timeout(time: 8, unit: 'HOURS')
+    }
+
+    environment {
+        _JAVA_OPTIONS = '-Xmx3G -Xms512M'
+        GH_REPO = 'SaolGhra/ElytraSwapper'
+    }
+
+    stages {
+        stage('Setup') {
+            steps {
+                sh '''
+                    set -e
+                    . ./ci-env.sh
+                    if [ ! -x "$JAVA_HOME"/bin/javac ]; then
+                        mkdir -p "$JAVA_HOME"
+                        curl -sSL "https://api.adoptium.net/v3/binary/latest/25/ga/linux/x64/jdk/hotspot/normal/eclipse" \
+                            -o "$JAVA_HOME/../jdk25.tar.gz"
+                        tar -xzf "$JAVA_HOME/../jdk25.tar.gz" -C "$JAVA_HOME" --strip-components=1
+                        rm -f "$JAVA_HOME/../jdk25.tar.gz"
+                    fi
+                    chmod +x gradlew buildMatrix.sh
+
+                    # Agents are disposable containers: python3 (the scanner) and unzip (counting the
+                    # classes in each built jar; without it every jar reads as empty) per build.
+                    if ! command -v python3 >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1; then
+                        if command -v apt-get >/dev/null 2>&1; then
+                            apt-get update -qq && apt-get install -y -qq python3 unzip >/dev/null
+                        elif command -v apk >/dev/null 2>&1; then
+                            apk add --no-cache python3 unzip >/dev/null
+                        fi
+                        command -v python3 >/dev/null && command -v unzip >/dev/null || {
+                            echo "!! could not install python3 and unzip, the scanner needs both"; exit 1; }
+                    fi
+                    mkdir -p build
+                    # The CI scripts run from a copy, so a BASE_REF replay (an older tree with no ci/)
+                    # still runs this run's scripts.
+                    rm -rf "$WORKSPACE@ci" && cp -r ci "$WORKSPACE@ci"
+                '''
+                script {
+                    env.CI = "${env.WORKSPACE}@ci"
+                    if (params.BASE_REF?.trim()) {
+                        // ci-env.sh did not exist in every old tree; keep this run's.
+                        sh """
+                            set -e
+                            cp ci-env.sh build/ci-env.sh
+                            git checkout -f ${params.BASE_REF.trim()}
+                            [ -f ci-env.sh ] || cp build/ci-env.sh ci-env.sh
+                            chmod +x gradlew buildMatrix.sh
+                        """
+                        echo "BASE_REF: scanning as if the repo were at ${params.BASE_REF}"
+                    }
+                    env.BASE_SHA = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+                    env.BASE_ACTIVE = sh(returnStdout: true,
+                            script: "sed -n 's/^stonecutter active \"\\([^\"]*\\)\".*/\\1/p' stonecutter.gradle.kts").trim()
+                    echo "base ${params.BASE_BRANCH} @ ${env.BASE_SHA}, Stonecutter active ${env.BASE_ACTIVE}"
+                }
+            }
+        }
+
+        stage('Selftest') {
+            when { expression { return params.RUN_SELFTEST } }
+            steps {
+                sh '''
+                    set -e
+                    set -o pipefail
+                    . ./ci-env.sh       # javac, for jar_equiv's self-check
+                    python3 "$CI/version_scan.py" --check
+                    python3 "$CI/jar_equiv.py" --check
+                    python3 "$CI/verify/swap_world.py" selfcheck
+                    python3 "$CI/version_scan.py" selftest --repo "$WORKSPACE" | tee build/selftest.txt
+                '''
+            }
+            post {
+                failure {
+                    script {
+                        notify('Elytra version scan: SELFTEST FAILED',
+                               'the pin resolver no longer reproduces the existing versions; upstream ' +
+                               'numbering probably changed. ' + env.BUILD_URL, 'rotating_light', 'high')
+                        env.VERSION_STOPPED = 'true'
+                    }
+                }
+                always { archiveArtifacts artifacts: 'build/selftest.txt', allowEmptyArchive: true }
+            }
+        }
+
+        stage('Detect') {
+            steps {
+                script {
+                    withEnv(["FORCE_MISSING=${params.FORCE_VERSION?.trim() ?: ''}"]) {
+                        sh '''
+                            set -e
+                            set -o pipefail
+                            python3 "$CI/version_scan.py" detect --repo "$WORKSPACE" \
+                                --json build/scan.json --versions-out build/scan-versions.txt \
+                                --force-missing "$FORCE_MISSING" | tee build/scan.txt
+                        '''
+                    }
+                    env.NEW_VERSIONS = readFile('build/scan-versions.txt').trim()
+                    echo env.NEW_VERSIONS ? "new: ${env.NEW_VERSIONS.replace('\n', ', ')}" : 'nothing new upstream'
+                }
+            }
+            post { always { archiveArtifacts artifacts: 'build/scan.txt,build/scan.json', allowEmptyArchive: true } }
+        }
+
+        stage('Scaffold, port and release') {
+            when { expression { return env.NEW_VERSIONS?.trim() } }
+            steps {
+                script {
+                    def slugs = env.NEW_VERSIONS.trim().readLines().collect { it.trim() }.findAll { it }
+                    if (params.BASE_REF?.trim()) {
+                        slugs = slugs.take(1)
+                        echo "BASE_REF: only the oldest new version, ${slugs[0]}"
+                    }
+                    def done = []
+                    def skipped = []
+                    def testRun = params.PUBLISH_DRY_RUN || params.BASE_REF?.trim() || params.PORT_REPLAY?.trim() ||
+                            params.PORT_GUARD_TEST || params.FORCE_PORT
+                    def forcePort = params.FORCE_PORT || params.PORT_REPLAY?.trim() || params.PORT_GUARD_TEST
+
+                    for (slug in slugs) {
+                        def branchName = "${testRun ? 'auto-test' : 'auto'}/mc-${slug}"
+
+                        // A daily cron must not raise the same version every morning.
+                        def exists = sh(script: "git ls-remote --heads origin ${branchName} | wc -l",
+                                        returnStdout: true).trim()
+                        if (exists != '0') {
+                            echo "${branchName} already exists on the remote: already raised, skipping"
+                            skipped << slug
+                            continue
+                        }
+
+                        sh """
+                            set -e
+                            git checkout -f -B ${branchName} ${env.BASE_SHA}
+                            git clean -fd versions/
+                            chmod +x gradlew buildMatrix.sh
+                        """
+
+                        def report = sh(script: """
+                            set -e
+                            set -o pipefail
+                            python3 "\$CI/version_scan.py" scaffold ${slug} --repo "\$WORKSPACE" --pins build/scan.json
+                        """, returnStdout: true).trim()
+                        echo report
+                        def mc = report.readLines().find { it.startsWith('mc ') }?.substring(3)?.trim() ?: slug
+                        def nodes = report.readLines().find { it.startsWith('nodes ') }?.substring(6)?.trim()
+                        if (!nodes) { error("scaffold produced no node list for ${mc}") }
+                        def nodeList = nodes.split(';').collect { it.trim() }.findAll { it }.join(';')
+                        def loaders = nodes.split(';').collect { it.trim().split(' ')[0] }.join(' ')
+                        def pins = report.readLines().find { it.startsWith('pins ') }?.substring(5) ?: ''
+                        def kind = report.readLines().find { it.startsWith('kind ') }?.substring(5)?.trim() ?: 'new'
+                        def notes = []
+
+                        // The scaffolder may only create versions/<mc>/ and edit settings.gradle.kts.
+                        withEnv(["MC_RE=${mc.replace('.', '\\.')}"]) {
+                            sh '''
+                                set -e
+                                git status --porcelain -- ':!gradlew' ':!ci-env.sh' | sed 's/^...//' > build/changed.txt
+                                echo "changed paths:"; sed 's/^/  /' build/changed.txt
+                                [ -s build/changed.txt ] || { echo "!! scaffold changed nothing"; exit 1; }
+                                BAD=$(grep -vE "^(settings\\.gradle\\.kts|versions/$MC_RE/)" build/changed.txt || true)
+                                [ -z "$BAD" ] || { echo "!! scaffold touched paths it must not:"; echo "$BAD"; exit 1; }
+                            '''
+                        }
+
+                        // 1. As scaffolded.
+                        def ok = buildNodes(mc, loaders)
+
+                        // 2. Newer build plugins (26.4: Loom 1.17.491 could not parse "3.4.3-mojang").
+                        if (!ok) {
+                            def bumped = sh(script: 'python3 "$CI/version_scan.py" bump-plugins --repo "$WORKSPACE"',
+                                            returnStdout: true).trim()
+                            echo bumped
+                            def changes = bumped.readLines().findAll { it.startsWith('bumped ') }.collect { it.substring(7) }
+                            if (changes) {
+                                notes << "Build plugins bumped: ${changes.join(', ')}"
+                                ok = buildNodes(mc, loaders)
+                            }
+                        }
+
+                        // 3. The porting step, against a local commit of exactly what it was handed.
+                        if (!ok || forcePort) {
+                            sh """
+                                set -e
+                                git add -A -- versions/ settings.gradle.kts stonecutter.gradle.kts
+                                git -c user.name=SaolGhra -c user.email=47499708+SaolGhra@users.noreply.github.com \
+                                    commit -q -m "scaffold ${mc}"
+                                cp build/nodebuild-${mc}.log build/port-input.log
+                            """
+                            env.PORT_BASE = sh(script: 'git rev-parse HEAD', returnStdout: true).trim()
+                            runPort(mc, nodeList)
+                            notes << (params.PORT_REPLAY?.trim() ? "Port replayed from ${params.PORT_REPLAY}" :
+                                      'Ported by the porting step (transcript in the scan build\'s artifacts)')
+                            if (!buildNodes(mc, loaders)) {
+                                stopVersion(mc, 'the port does not compile when the pipeline rebuilds it', compileErrors(mc))
+                            }
+                        }
+
+                        // Unit tests, the same two eras as the release pipeline.
+                        if (sh(returnStatus: true, script: '''
+                                set -o pipefail
+                                . ./ci-env.sh
+                                for v in 1.20.1 1.21.11; do
+                                    ./gradlew --console=plain -q "Set active project to $v" &&
+                                    ./gradlew --console=plain ":$v:cleanTest" ":$v:test" --stacktrace || exit 1
+                                done 2>&1 | tee build/unit.log''') != 0) {
+                            restoreActive()
+                            stopVersion(mc, 'unit tests failed',
+                                        sh(returnStdout: true, script: "grep -m3 -E 'FAILED|error:' build/unit.log || true").trim())
+                        }
+                        restoreActive()
+
+                        olderNodesUnchanged(mc)
+
+                        // One commit: scaffold + plugin bump + port. The trailer marks it for the
+                        // release job, which skips re-releasing it after landing it.
+                        def subject = kind == 'neoforge-catchup' ? "feat: add NeoForge support for Minecraft ${mc}"
+                                                                  : "feat: add support for Minecraft ${mc}"
+                        withEnv(["SUBJECT=${subject}", "PINS=${pins}", "NOTES=${notes.join('\n')}", "MC=${mc}"]) {
+                            sh '''
+                                set -e
+                                git reset -q --soft "$BASE_SHA"
+                                git reset -q
+                                git add -A -- versions/ settings.gradle.kts stonecutter.gradle.kts build.gradle.kts \
+                                    fabric/build.gradle.kts neoforge/build.gradle.kts src/ fabric/src/ neoforge/src/
+                                {
+                                    echo "$SUBJECT"
+                                    echo
+                                    echo "Added by the version scan. Pins: $PINS"
+                                    [ -n "$NOTES" ] && { echo; echo "$NOTES"; }
+                                    echo
+                                    echo "Auto-release: mc-$MC"
+                                } > build/commitmsg.txt
+                                git -c user.name=SaolGhra -c user.email=47499708+SaolGhra@users.noreply.github.com \
+                                    commit -q -F build/commitmsg.txt
+                                git show --stat HEAD | head -40
+                                git diff "$BASE_SHA" HEAD > "build/mc-$MC.diff"
+                            '''
+                        }
+                        archiveArtifacts artifacts: "build/mc-${mc}.diff", allowEmptyArchive: true
+
+                        if (params.DRY_RUN) {
+                            echo "DRY_RUN: would push ${branchName} and start the release"
+                            done << slug
+                        } else {
+                            withToken('github-token', 'GH_TOKEN') {
+                                withEnv(["BR=${branchName}"]) {
+                                    sh '''
+                                        set +x
+                                        git push -q "https://x-access-token:$GH_TOKEN@github.com/$GH_REPO.git" "HEAD:refs/heads/$BR"
+                                        echo "pushed $BR"
+                                    '''
+                                }
+                            }
+                            // Not waited on, so this agent is freed before the release build needs one.
+                            // No GitHub release: those are per mod.version, and this one already has its
+                            // tag. The new version ships to Modrinth and CurseForge only.
+                            build job: params.RELEASE_JOB, wait: false, parameters: [
+                                string(name: 'RELEASE_REF', value: branchName),
+                                booleanParam(name: 'AUTO_RELEASE', value: true),
+                                booleanParam(name: 'PUBLISH_DRY_RUN', value: params.PUBLISH_DRY_RUN),
+                                string(name: 'TARGET_VERSION', value: mc),
+                                string(name: 'TARGET_LOADERS', value: loaders),
+                                booleanParam(name: 'PUBLISH_GITHUB', value: false),
+                                text(name: 'CHANGELOG', value: "Support for Minecraft ${mc}"),
+                            ]
+                            notify("Elytra MC ${mc}: ready, release build started",
+                                   "${loaders} for ${mc} built and passed the unit tests. " +
+                                   (notes ? notes.join('. ') + '. ' : '') +
+                                   "${params.RELEASE_JOB} now runs the jar audit and in-game check on ${branchName} and " +
+                                   (params.PUBLISH_DRY_RUN ? 'publishes nothing (dry run).' : 'publishes if they pass.'),
+                                   'sparkles', 'default')
+                            done << slug
+                        }
+
+                        sh """
+                            set -e
+                            git checkout -f ${env.BASE_SHA}
+                            git clean -fd versions/
+                        """
+                    }
+
+                    echo "raised: ${done ?: 'none'}; already raised: ${skipped ?: 'none'}"
+                    currentBuild.description = done ? "new: ${done.join(', ')}" : 'nothing new'
+                }
+            }
+        }
+    }
+
+    post {
+        failure {
+            script {
+                if (env.VERSION_STOPPED != 'true') {
+                    notify('Elytra version scan FAILED', "${env.BUILD_URL}console", 'rotating_light', 'high')
+                }
+            }
+        }
+        always {
+            archiveArtifacts artifacts: 'build/scan.txt,build/scan.json,build/selftest.txt', allowEmptyArchive: true
+        }
+        cleanup {
+            sh 'git worktree remove --force "$WORKSPACE@base" 2>/dev/null || true; rm -rf "$WORKSPACE@ci" "$WORKSPACE@base"'
+            cleanWs()
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Wiring this up in Jenkins (one-time; the "Elytra Swapper" job keeps its own config)
+//
+//  1. New Item -> "elytra-swapper-version-scan" -> Pipeline.
+//  2. Pipeline script from SCM, Git, the same repository URL and credentials as "Elytra Swapper",
+//     Branch Specifier */master, Script Path Jenkinsfile.version-scan, Lightweight checkout UNTICKED
+//     (this job writes files, runs Gradle and pushes a branch).
+//  3. Run it once by hand with DRY_RUN ticked. The daily cron is declared in this file's triggers
+//     block once the dry runs have passed; Jenkins arms it on the first build after that.
+//  4. Credentials: github-token (already used by "Elytra Swapper"; needs contents:write to push
+//     auto/ branches) and claude-oauth-token (secret text, the porting tool's setup token, shared with
+//     Armor HUD's scan). Without it, a version that needs porting stops with "... missing".
+// ---------------------------------------------------------------------------------------------

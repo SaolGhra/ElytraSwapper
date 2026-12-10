@@ -24,13 +24,17 @@ if [[ -z "${!TOKEN_VAR:-}" ]]; then
     exit 1
 fi
 
-ALL_VERSIONS=(1.20 1.20.1 1.20.2 1.20.3 1.20.4 1.20.5 1.20.6
-              1.21 1.21.1 1.21.2 1.21.3 1.21.4 1.21.5 1.21.6
-              1.21.7 1.21.8 1.21.9 1.21.10 1.21.11
-              26.1 26.1.1 26.1.2 26.2 26.3 26.4)
+# Every version with a versions/<mc>/ node, oldest first. Read from the tree rather than listed here,
+# so a version the version scan adds is built and published without editing this script.
+mapfile -t ALL_VERSIONS < <(ls versions | sort -V)
 
-# NeoForge was forked from Forge at 1.20.2 and does not exist before it.
-neoforge_supported() { [[ "$1" != "1.20" && "$1" != "1.20.1" ]]; }
+# NeoForge was forked from Forge at 1.20.2 and does not exist before it; a version NeoForge has not
+# released for yet is pinned [UNSUPPORTED] too.
+neoforge_supported() { ! grep -q '^deps.neoforge=\[UNSUPPORTED\]' "versions/$1/gradle.properties"; }
+
+# LOADERS narrows a run to some loaders ("neoforge" for a NeoForge catch-up). Default: both.
+LOADERS="${LOADERS:-fabric neoforge}"
+wants() { [[ " $LOADERS " == *" $1 "* ]]; }
 
 VERSIONS=("${@:-}")
 [[ -z "${VERSIONS[0]:-}" ]] && VERSIONS=("${ALL_VERSIONS[@]}")
@@ -47,8 +51,10 @@ for v in "${VERSIONS[@]}"; do
         echo "  !! could not make $v active"; FAIL+=("$v:set-active"); continue
     fi
 
-    targets=(":fabric:$v:$TASK")
-    neoforge_supported "$v" && targets+=(":neoforge:$v:$TASK")
+    targets=()
+    wants fabric && targets+=(":fabric:$v:$TASK")
+    wants neoforge && neoforge_supported "$v" && targets+=(":neoforge:$v:$TASK")
+    (( ${#targets[@]} )) || { echo "  -- $v: nothing to do for loaders '$LOADERS'"; continue; }
 
     if "${GRADLE[@]}" "${targets[@]}"; then
         echo "  -- $v published to $PLATFORM"; PASS+=("$v")
