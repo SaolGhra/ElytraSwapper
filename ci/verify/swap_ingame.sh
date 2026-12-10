@@ -32,7 +32,7 @@ MODE=swap; [[ "${SWAP_CONTROL:-0}" == 1 ]] && MODE=control
 OUTDIR="$ROOT/build/swap-check"; mkdir -p "$OUTDIR"
 # A NeoForge mod-loading warning puts up a screen that blocks the world from opening (and every
 # player sees it at launch), so it fails the run rather than waiting out the boot timeout.
-FAIL_RE='Incompatible mods found|Mods loaded with [0-9]+ warning|ModLoadingException|LoadingFailedException|Failed to load mods|Missing or unsupported mandatory dependencies|Mixin apply failed|Minecraft Crash Report|#@!@# Game crashed'
+FAIL_RE='runClient FAILED|Unsupported class file major version|Incompatible mods found|Mods loaded with [0-9]+ warning|ModLoadingException|LoadingFailedException|Failed to load mods|Missing or unsupported mandatory dependencies|Mixin apply failed|Minecraft Crash Report|#@!@# Game crashed'
 DONE='\[elytraswapper verify\] (done, quitting|no integrated server)'
 # 26.4 leaves idle non-daemon thread pools behind, so after main() returns its own shutdown watchdog
 # writes a crash report and halts the JVM. That is after the worlds are saved and is not the mod's.
@@ -94,6 +94,11 @@ check_one() {  # check_one <mc>
 
     # NeoForge dev runs log in as Dev already; a second --username there is a launch error.
     local user=""; [[ "$LOADER" == fabric ]] && user="--username $USERNAME"
+    # The dev runtime cannot read LWJGL 3.4.3's Java 27 tier (see swap_world.py strip-mr). Before
+    # every launch, so a cold cache that only downloads the jar during the first launch is fixed
+    # for the rerun.
+    local java; java="$(sed -n 's/^mod\.java=//p' "versions/$mc/gradle.properties")"
+    python3 "$HERE/swap_world.py" strip-mr "${GRADLE_USER_HOME:-$HOME/.gradle}" "${java:-25}"
     env $(display_env) ELYTRA_VERIFY_SWAP="$MODE" setsid "${GRADLE[@]}" ":$LOADER:$mc:runClient" \
         --args="--quickPlaySingleplayer $WORLD --width $WIN_W --height $WIN_H $user" > "$log" 2>&1 &
     local gpid=$!

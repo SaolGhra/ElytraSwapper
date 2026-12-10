@@ -205,6 +205,36 @@ def _selfcheck():
     print("swap_world selfcheck ok")
 
 
+def strip_mr(gradle_home, java):
+    """Remove multi-release tiers newer than `java` from cached LWJGL jars, in place.
+
+    LWJGL 3.4.3 (26.3, 26.4) ships a Java 27 tier, and Loom's Architectury Transformer reads every
+    class on the dev runtime classpath with an ASM that refuses class file version 71, so runClient
+    dies before the game starts. The game runs on `java`, which never loads those classes anyway.
+    """
+    import tempfile
+    stripped = 0
+    for jar in (Path(gradle_home) / "caches/modules-2/files-2.1").glob("org.lwjgl/*/*/*/*.jar"):
+        def newer(n):
+            if not n.startswith("META-INF/versions/"):
+                return False
+            tier = n.split("/")[2]
+            return tier.isdigit() and int(tier) > java
+        with zipfile.ZipFile(jar) as z:
+            if not any(newer(n) for n in z.namelist()):
+                continue
+            fd, tmp = tempfile.mkstemp(dir=jar.parent, suffix=".tmp")
+            os.close(fd)
+            with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as out:
+                for info in z.infolist():
+                    if not newer(info.filename):
+                        out.writestr(info, z.read(info.filename))
+        os.replace(tmp, jar)
+        stripped += 1
+        print(f"stripped Java {java + 1}+ tiers from {jar.name}")
+    return stripped
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -218,12 +248,18 @@ def main():
     c.add_argument("--expect", choices=("elytra", "chestplate"), default="elytra")
     sub.add_parser("selfcheck")
     sub.add_parser("dv").add_argument("mc")
+    st = sub.add_parser("strip-mr")
+    st.add_argument("gradle_home")
+    st.add_argument("java", type=int)
     a = ap.parse_args()
     if a.cmd == "make":
         make(a.mc, a.saves, a.name, a.username)
         return 0
     if a.cmd == "dv":
         print(data_version(a.mc))
+        return 0
+    if a.cmd == "strip-mr":
+        strip_mr(a.gradle_home, a.java)
         return 0
     if a.cmd == "selfcheck":
         _selfcheck()
