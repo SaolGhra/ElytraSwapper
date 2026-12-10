@@ -9,7 +9,7 @@ version = "${version}"
 displayName = "${name}"
 displayURL = "https://modrinth.com/mod/elytra-swapper"
 authors = "SaolGhra"
-logoFile = "assets/elytraswapper/elytraswapper.png"
+${logo_key} = "assets/elytraswapper/elytraswapper.png"
 description = '''Swap between an Elytra and a Chestplate with a single keypress.'''
 
 [[dependencies.${id}]]

@@ -63,6 +63,9 @@ tasks.processResources {
         "version" to mod.version,
         "mc_dep" to vprops.getValue("mod.mc_dep_forgelike"),
         "neoforge" to vprops.getValue("deps.neoforge"),
+        // NeoForge 26.4 deprecates logoFile and shows a warning screen at every launch for it; the
+        // logo is square, so from 26.4 it is an iconFile. Older loaders only know logoFile.
+        "logo_key" to if (stonecutter.eval(stonecutter.current.version, ">=26.4")) "iconFile" else "logoFile",
     )
 }
 

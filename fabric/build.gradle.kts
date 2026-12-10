@@ -12,6 +12,8 @@ plugins {
 // project's own projectDir, and a branch node's is <loader>/versions/<mc>/, which does not exist.
 val vprops = versionProps(stonecutter.current.version)
 val unobf = vprops.getValue("mod.unobfuscated").toBoolean()
+// A node may pin its own loader (a new Fabric API can need a newer one); older nodes share the root pin.
+val fabricLoader = vprops["deps.fabric_loader"] ?: mod.dep("fabric_loader")
 val modDep = if (unobf) "implementation" else "modImplementation"
 
 // The central Stonecutter script is NOT applied to loader branch nodes, so this project applies loom
@@ -47,7 +49,7 @@ dependencies {
     "minecraft"("com.mojang:minecraft:${stonecutter.current.version}")
     if (!unobf) "mappings"(loomExt.officialMojangMappings())
 
-    modDep("net.fabricmc:fabric-loader:${mod.dep("fabric_loader")}")
+    modDep("net.fabricmc:fabric-loader:$fabricLoader")
     modDep("net.fabricmc.fabric-api:fabric-api:${vprops.getValue("deps.fabric_api")}")
 
 }
@@ -63,7 +65,7 @@ tasks.processResources {
         "id" to mod.id,
         "name" to mod.name,
         "version" to mod.version,
-        "fabric_loader" to mod.dep("fabric_loader"),
+        "fabric_loader" to fabricLoader,
         "mc_dep" to vprops.getValue("mod.mc_dep_fabric"),
         "java" to vprops.getValue("mod.java"),
     )
