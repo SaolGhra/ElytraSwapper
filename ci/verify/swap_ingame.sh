@@ -38,8 +38,11 @@ DONE='\[elytraswapper verify\] (done, quitting|no integrated server)'
 # writes a crash report and halts the JVM. That is after the worlds are saved and is not the mod's.
 POST_MAIN='Description: Client shutdown from post-main'
 crashed() {  # any failure line, or a crash report other than the post-main shutdown watchdog
-    grep -E "$FAIL_RE" "$1" | grep -qvE 'Minecraft Crash Report|#@!@# Game crashed' && return 0
-    (( $(grep -c 'Minecraft Crash Report' "$1") > $(grep -c "$POST_MAIN" "$1") ))
+    grep -E "$FAIL_RE" "$1" | grep -qvE 'Minecraft Crash Report|#@!@# Game crashed|runClient FAILED' && return 0
+    (( $(grep -c 'Minecraft Crash Report' "$1") > $(grep -c "$POST_MAIN" "$1") )) && return 0
+    # The watchdog halts the JVM with a non-zero code, which fails runClient too; only a runClient
+    # failure without it counts.
+    grep -q 'runClient FAILED' "$1" && ! grep -q "$POST_MAIN" "$1"
 }
 ORIGINAL_ACTIVE="$(sed -n 's/^stonecutter active "\([^"]*\)".*/\1/p' stonecutter.gradle.kts)"
 # --no-daemon: the client JVM is then a child of this launch, in its process group, so one group
