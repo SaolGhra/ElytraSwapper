@@ -184,6 +184,11 @@ pipeline {
     }
 
     environment {
+        // A persistent Gradle cache slot: /var/jenkins_home/gradle-cache is bind-mounted from the host
+        // (/srv/jenkins-cache/gradle) into every cloud agent, so builds stop re-downloading Minecraft
+        // for every node. Each job has its own slot, so Loom's pid-based cache lock (meaningless across
+        // containers) is never contended; disableConcurrentBuilds() keeps it to one build per job.
+        GRADLE_USER_HOME = '/var/jenkins_home/gradle-cache/elytra'
         _JAVA_OPTIONS = '-Xmx3G -Xms512M'
         TARGET_VERSION = "${params.TARGET_VERSION}"
         // Read by buildMatrix.sh, publishMatrix.sh and the swap check. Blank TARGET_LOADERS: both.
@@ -218,6 +223,9 @@ pipeline {
                 // supply a JVM new enough to RUN Gradle 9.5, which means 25.
                 sh '''
                     set -e
+                    # A build killed mid-run leaves Loom's pid lock behind and the next one would wait an
+                    # hour on it. This slot is only used by one build at a time, so any lock is stale.
+                    rm -f "$GRADLE_USER_HOME"/caches/fabric-loom/.*.lock
                     . ./ci-env.sh
                     if [ ! -x "$JAVA_HOME"/bin/javac ]; then
                         mkdir -p "$JAVA_HOME"
