@@ -277,6 +277,9 @@ pipeline {
                         'would. The guard must fail the run.')
     }
 
+    // Daily, an hour after Armor HUD's scan so the two never queue for the same agent at once.
+    triggers { cron('H 7 * * *') }
+
     options {
         timestamps()
         disableConcurrentBuilds()
@@ -598,7 +601,7 @@ pipeline {
 //     Branch Specifier */master, Script Path Jenkinsfile.version-scan, Lightweight checkout UNTICKED
 //     (this job writes files, runs Gradle and pushes a branch).
 //  3. Run it once by hand with DRY_RUN ticked. The daily cron is declared in this file's triggers
-//     block once the dry runs have passed; Jenkins arms it on the first build after that.
+//     block; Jenkins arms it on the first build.
 //  4. Credentials: github-token (already used by "Elytra Swapper"; needs contents:write to push
 //     auto/ branches) and claude-oauth-token (secret text, the porting tool's setup token, shared with
 //     Armor HUD's scan). Without it, a version that needs porting stops with "... missing".
