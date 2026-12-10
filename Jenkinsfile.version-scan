@@ -77,7 +77,13 @@ def compileErrors(String mc) {
 def restoreActive() {
     sh '''
         . ./ci-env.sh
-        ./gradlew --console=plain -q "Set active project to $BASE_ACTIVE"
+        if ! ./gradlew --console=plain -q "Set active project to $BASE_ACTIVE"; then
+            # A node that fails to configure (the case a fresh scaffold exists to catch) fails every
+            # Gradle call, this one included. Stonecutter never got to rewrite anything then, so
+            # the tree is still on BASE_ACTIVE as long as src/ is untouched.
+            echo "!! could not run the switch back to $BASE_ACTIVE; checking nothing moved"
+            git diff --quiet HEAD -- src || { echo "!! src/ changed and cannot be switched back"; exit 1; }
+        fi
         [ "$(sed -n 's/^stonecutter active "\\([^"]*\\)".*/\\1/p' stonecutter.gradle.kts)" = "$BASE_ACTIVE" ]
     '''
 }
