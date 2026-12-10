@@ -21,6 +21,12 @@ val javaVersion: Int = mod.prop("java").toInt()
 // stonecutter.gradle.kts at one shared version.
 apply(plugin = if (unobfuscated) "dev.architectury.loom-no-remap" else "dev.architectury.loom-remap")
 
+// `verify` compiles in ElytraSwapperVerifyHook, the seam the in-game check (ci/verify/) drives. It is
+// resolved when a version is made active, so verification runs pass -Pelytra.verify=true to both
+// "Set active project" and runClient. Release builds leave it off: the class and its call site stay
+// commented out, and the jar audit in the Jenkinsfile refuses any jar that carries the class.
+stonecutter.const("verify", providers.gradleProperty("elytra.verify").isPresent)
+
 version = "${mod.version}+$minecraft"
 group = mod.group
 

@@ -57,6 +57,9 @@ public final class ElytraSwapper {
         if (client.player == null) {
             return;
         }
+        //? if verify {
+        /*ElytraSwapperVerifyHook.onClientTick(client);
+        *///?}
         while (SWAP_KEY.consumeClick()) {
             InventoryUtils.swapChestplate(client);
         }
